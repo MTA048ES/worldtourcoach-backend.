@@ -63,6 +63,13 @@ function createFakeRepository() {
         .sort();
       return fechas.length > 0 ? fechas[fechas.length - 1] : null;
     },
+    async oldestActivityDate() {
+      const fechas = [...actividades.values()]
+        .map((actividad) => actividad.fecha)
+        .filter(Boolean)
+        .sort();
+      return fechas.length > 0 ? fechas[0] : null;
+    },
     async upsertTrack(row) {
       tracks.set(row.actividad_id, row);
     },
@@ -130,7 +137,31 @@ function createFakeIntervals(activities) {
   };
 }
 
-function buildSync(repository, intervals) {
+// Simula la API real: solo devuelve las actividades que caen dentro de
+// la ventana solicitada. Así se puede comprobar el backfill histórico.
+function createFilteringIntervals(activities) {
+  const llamadasStreams = [];
+  const llamadasLista = [];
+  return {
+    llamadasStreams,
+    llamadasLista,
+    async listActivities(ventana) {
+      llamadasLista.push(ventana);
+      const desde = new Date(`${ventana.oldest}T00:00:00Z`).getTime();
+      const hasta = new Date(`${ventana.newest}T23:59:59Z`).getTime();
+      return activities.filter((actividad) => {
+        const fecha = new Date(actividad.start_date_local).getTime();
+        return fecha >= desde && fecha <= hasta;
+      });
+    },
+    async getStreams(id) {
+      llamadasStreams.push(id);
+      return buildStreams();
+    },
+  };
+}
+
+function buildSync(repository, intervals, options = {}) {
   const segmentsService = createSegmentsService({ repository, userId: 'u1' });
   return createActivitiesSync({
     repository,
@@ -138,6 +169,7 @@ function buildSync(repository, intervals) {
     intervals,
     userId: 'u1',
     now: () => new Date('2026-06-01T10:00:00Z'),
+    ...options,
   });
 }
 
@@ -199,13 +231,138 @@ test('sin fecha, el sync empieza cerca de la última actividad guardada', async 
 
   await sync.run({ hasta: '2026-06-01' });
 
-  assert.equal(intervals.llamadasLista.length, 1);
+  assert.ok(intervals.llamadasLista.length >= 1);
   assert.equal(
     intervals.llamadasLista[0].oldest,
     '2026-04-24',
     'la última actividad es del 8 de mayo: se solapan 14 días',
   );
   assert.equal(intervals.llamadasLista[0].newest, '2026-06-01');
+});
+
+test('sin fecha, el sync recupera historial anterior a la ventana incremental', async () => {
+  const repository = createFakeRepository();
+  const recientes = createFilteringIntervals(ACTIVIDADES);
+  const sync = buildSync(repository, recientes);
+  await sync.run({ desde: '2026-01-01', hasta: '2026-06-01' });
+  assert.equal(repository.actividades.size, 2);
+
+  const antigua = {
+    id: 'old1',
+    start_date_local: '2025-08-01T08:00:00',
+    type: 'Ride',
+    moving_time: 1200,
+    distance: 9600,
+    average_watts: 190,
+  };
+  const intervals = createFilteringIntervals([...ACTIVIDADES, antigua]);
+  const sync2 = buildSync(repository, intervals);
+  const resultado = await sync2.run({ hasta: '2026-06-01' });
+
+  assert.equal(resultado.estado, 'listo');
+  assert.equal(resultado.nuevas, 1);
+  assert.equal(resultado.hay_mas, true, 'la app debe seguir buscando historial');
+  assert.ok(repository.actividades.has('old1'), 'se importa la actividad antigua');
+  assert.ok(
+    intervals.llamadasLista.some((ventana) => ventana.oldest < '2026-04-24'),
+    'consulta una ventana anterior a la incremental',
+  );
+});
+
+test('si falla guardar la traza, la actividad se reintenta en el siguiente sync', async () => {
+  const repository = createFakeRepository();
+  const upsertTrackOriginal = repository.upsertTrack;
+  repository.upsertTrack = async (row) => {
+    if (row.actividad_id === 'i1') throw new Error('fallo de traza');
+    return upsertTrackOriginal(row);
+  };
+
+  const intervals = createFakeIntervals(ACTIVIDADES);
+  const sync = buildSync(repository, intervals);
+  const resultado = await sync.run({ desde: '2026-01-01', hasta: '2026-06-01' });
+
+  assert.equal(resultado.errores, 1);
+  assert.equal(repository.actividades.has('i1'), false, 'no se marca como existente sin traza');
+  assert.equal(repository.actividades.has('i2'), true);
+
+  repository.upsertTrack = upsertTrackOriginal;
+  const segunda = await sync.run({ desde: '2026-01-01', hasta: '2026-06-01' });
+
+  assert.equal(segunda.nuevas, 1);
+  assert.equal(repository.actividades.has('i1'), true);
+  assert.equal(repository.tracks.has('i1'), true);
+});
+
+test('el backfill se detiene cuando ya no queda historial anterior', async () => {
+  const repository = createFakeRepository();
+  const intervals = createFilteringIntervals(ACTIVIDADES);
+  const sync = buildSync(repository, intervals);
+
+  await sync.run({ desde: '2026-01-01', hasta: '2026-06-01' });
+  const primera = await sync.run({ hasta: '2026-06-01' });
+
+  assert.equal(primera.nuevas, 0);
+  assert.equal(primera.hay_mas, false);
+  assert.equal(primera.historico_completo, true);
+
+  const llamadasAntes = intervals.llamadasLista.length;
+  const streamsAntes = intervals.llamadasStreams.length;
+  const segunda = await sync.run({ hasta: '2026-06-01' });
+
+  assert.equal(segunda.historico_completo, true);
+  assert.equal(segunda.hay_mas, false);
+  assert.equal(intervals.llamadasStreams.length, streamsAntes, 'no vuelve a descargar');
+  assert.equal(
+    intervals.llamadasLista.length,
+    llamadasAntes + 1,
+    'solo consulta la ventana incremental',
+  );
+});
+
+test('el backfill respeta el máximo y deja hay_mas para la siguiente tanda', async () => {
+  const repository = createFakeRepository();
+  const syncSemilla = buildSync(repository, createFilteringIntervals(ACTIVIDADES));
+  await syncSemilla.run({ desde: '2026-01-01', hasta: '2026-06-01' });
+
+  const antiguas = [
+    '2025-06-15',
+    '2025-07-15',
+    '2025-08-15',
+    '2025-09-15',
+    '2025-10-15',
+  ].map((fecha, indice) => ({
+    id: `old${indice + 1}`,
+    start_date_local: `${fecha}T08:00:00`,
+    type: 'Ride',
+    moving_time: 1200,
+    distance: 9600,
+    average_watts: 185,
+  }));
+
+  const intervals = createFilteringIntervals([...ACTIVIDADES, ...antiguas]);
+  const sync = buildSync(repository, intervals, { maxNuevas: 2 });
+
+  const primera = await sync.run({ hasta: '2026-06-01' });
+  assert.equal(primera.nuevas, 2);
+  assert.equal(primera.hay_mas, true);
+
+  const segunda = await sync.run({ hasta: '2026-06-01' });
+  assert.equal(segunda.nuevas, 2);
+  assert.equal(segunda.hay_mas, true);
+
+  const tercera = await sync.run({ hasta: '2026-06-01' });
+  assert.equal(tercera.nuevas, 1);
+  assert.equal(tercera.hay_mas, true);
+
+  const cuarta = await sync.run({ hasta: '2026-06-01' });
+  assert.equal(cuarta.nuevas, 0);
+  assert.equal(cuarta.hay_mas, false);
+  assert.equal(cuarta.historico_completo, true);
+  assert.equal(repository.actividades.size, 7);
+
+  for (const antigua of antiguas) {
+    assert.ok(repository.actividades.has(antigua.id), `se importa ${antigua.id}`);
+  }
 });
 
 test('un fallo en una actividad no aborta el resto', async () => {
