@@ -3,9 +3,11 @@
 sync_garmin.py — Orquestador de sincronización Garmin → Supabase
 =================================================================
 
-Este script es un ORQUESTADOR. No implementa lógica de Garmin, Supabase,
-UPSERT, build_*_rows ni gestión de sesión. Reutiliza exclusivamente las
-funciones y mecanismos ya existentes en `garmin_to_supabase.py`.
+Este script es un ORQUESTADOR. Reutiliza las funciones y mecanismos ya
+existentes en `garmin_to_supabase.py`.
+
+Las salidas en bici se guardan en `garmin_activities`.
+Las carreras se guardan aparte, en `garmin_running_activities`.
 
 Arquitectura:
     GitHub Actions
@@ -23,12 +25,11 @@ Uso:
     python sync_garmin.py [--days N] [--mfa CODE]
 
 Variables de entorno (definidas en .env o GitHub Secrets):
-    GARMIN_EMAIL, GARMIN_PASSWORD, SUPABASE_URL, SUPABASE_ANON_KEY, USER_ID
+    GARMIN_EMAIL, GARMIN_PASSWORD, SUPABASE_URL, SUPABASE_SECRET_KEY, USER_ID
 """
 
 import os
 import sys
-import json
 import argparse
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -39,6 +40,7 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
+import requests
 from dotenv import load_dotenv
 load_dotenv()
 
@@ -49,7 +51,6 @@ from garmin_to_supabase import (
     EMAIL,
     PASSWORD,
     SUPABASE_URL,
-    SUPABASE_KEY,
     USER_ID,
     SESSION_DIR,
     date_range,
@@ -61,6 +62,7 @@ from garmin_to_supabase import (
     build_sleep_series_rows,
     build_activity_rows,
     supabase_upsert,
+    _supabase_headers,
 )
 
 
@@ -146,6 +148,25 @@ def save_garmin_session(garmin, session_file: Path):
     garmin.client.dump(str(session_file))
 
 
+def upsert_running(rows: list):
+    """
+    Guarda las carreras en su propia tabla (garmin_running_activities).
+    Si una carrera ya existe (mismo activity_id), la actualiza.
+    """
+    if not rows:
+        return True, None
+    url = f"{SUPABASE_URL}/rest/v1/garmin_running_activities?on_conflict=activity_id"
+    headers = _supabase_headers("resolution=merge-duplicates,return=minimal")
+    try:
+        resp = requests.post(url, headers=headers, json=rows, timeout=30)
+    except Exception as e:
+        return False, str(e)
+    if resp.status_code >= 400:
+        return False, f"{resp.status_code}: {resp.text[:200]}"
+    print(f"    [OK] {len(rows)} carreras guardadas")
+    return True, None
+
+
 def sync_data(garmin, start_date: str, end_date: str):
     """
     Descarga datos de Garmin y los sube a Supabase.
@@ -197,6 +218,10 @@ def sync_data(garmin, start_date: str, end_date: str):
     activities = garmin.get_activities_by_date(start_date, end_date, "cycling")
     print(f"    {len(activities)} actividades")
 
+    print("  Actividades de carrera...")
+    runs = garmin.get_activities_by_date(start_date, end_date, "running")
+    print(f"    {len(runs)} carreras")
+
     # --- Construir filas con build_*_rows EXISTENTES ---
     print("Construyendo filas...")
 
@@ -206,59 +231,32 @@ def sync_data(garmin, start_date: str, end_date: str):
     sleep_analysis_rows = build_sleep_analysis_rows(sleep)
     sleep_series_rows = build_sleep_series_rows(sleep)
     activity_rows = build_activity_rows(activities)
+    running_rows = build_activity_rows(runs)
 
-        # --- Subir a Supabase con UPSERT EXISTENTE ---
+    # --- Subir a Supabase con UPSERT EXISTENTE ---
     print("Subiendo a Supabase...")
 
     upsert_results = []
 
-    print("  garmin_wellness...")
-    ok, err = supabase_upsert("garmin_wellness", wellness_rows, start_date, end_date)
-    if not ok:
-        print(f"    [ERROR] {err}")
-        upsert_results.append(("garmin_wellness", err))
-    else:
-        upsert_results.append(("garmin_wellness", None))
+    for table, rows in (
+        ("garmin_wellness", wellness_rows),
+        ("garmin_hrv", hrv_rows),
+        ("garmin_sleep", sleep_rows),
+        ("garmin_activities", activity_rows),
+        ("garmin_sleep_analysis", sleep_analysis_rows),
+        ("garmin_sleep_series", sleep_series_rows),
+    ):
+        print(f"  {table}...")
+        ok, err = supabase_upsert(table, rows, start_date, end_date)
+        if not ok:
+            print(f"    [ERROR] {err}")
+        upsert_results.append((table, None if ok else err))
 
-    print("  garmin_hrv...")
-    ok, err = supabase_upsert("garmin_hrv", hrv_rows, start_date, end_date)
+    print("  garmin_running_activities...")
+    ok, err = upsert_running(running_rows)
     if not ok:
         print(f"    [ERROR] {err}")
-        upsert_results.append(("garmin_hrv", err))
-    else:
-        upsert_results.append(("garmin_hrv", None))
-
-    print("  garmin_sleep...")
-    ok, err = supabase_upsert("garmin_sleep", sleep_rows, start_date, end_date)
-    if not ok:
-        print(f"    [ERROR] {err}")
-        upsert_results.append(("garmin_sleep", err))
-    else:
-        upsert_results.append(("garmin_sleep", None))
-
-    print("  garmin_activities...")
-    ok, err = supabase_upsert("garmin_activities", activity_rows, start_date, end_date)
-    if not ok:
-        print(f"    [ERROR] {err}")
-        upsert_results.append(("garmin_activities", err))
-    else:
-        upsert_results.append(("garmin_activities", None))
-
-    print("  garmin_sleep_analysis...")
-    ok, err = supabase_upsert("garmin_sleep_analysis", sleep_analysis_rows, start_date, end_date)
-    if not ok:
-        print(f"    [ERROR] {err}")
-        upsert_results.append(("garmin_sleep_analysis", err))
-    else:
-        upsert_results.append(("garmin_sleep_analysis", None))
-
-    print("  garmin_sleep_series...")
-    ok, err = supabase_upsert("garmin_sleep_series", sleep_series_rows, start_date, end_date)
-    if not ok:
-        print(f"    [ERROR] {err}")
-        upsert_results.append(("garmin_sleep_series", err))
-    else:
-        upsert_results.append(("garmin_sleep_series", None))
+    upsert_results.append(("garmin_running_activities", None if ok else err))
 
     # Si cualquier UPSERT falló, la sincronización se considera fallida
     failed = [(table, err) for table, err in upsert_results if err is not None]
