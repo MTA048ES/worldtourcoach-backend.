@@ -1,26 +1,30 @@
 name: Bootstrap Garmin Session
+
 on:
   workflow_dispatch:
-    inputs:
-      garmin_tokens_base64:
-        description: "Base64-encoded content of garmin_tokens.json (local session)"
-        required: true
 
 permissions:
-  actions: read
+  contents: read
+
+concurrency:
+  group: garmin-session
+  cancel-in-progress: false
 
 jobs:
   bootstrap:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Create session directory
-        run: mkdir -p session/garmin_session
-
       - name: Decode and write garmin tokens
+        env:
+          TOKENS: ${{ secrets.GARMIN_TOKENS_BASE64 }}
         run: |
-          echo "${{ inputs.garmin_tokens_base64 }}" | base64 -d > session/garmin_session/garmin_tokens.json
-          echo "::add-mask::${{ inputs.garmin_tokens_base64 }}"
+          if [ -z "$TOKENS" ]; then
+            echo "::error::Falta el secreto GARMIN_TOKENS_BASE64"
+            exit 1
+          fi
+          mkdir -p session/garmin_session
+          printf '%s' "$TOKENS" | base64 -d > session/garmin_session/garmin_tokens.json
 
       - name: Validate JSON
         run: |
