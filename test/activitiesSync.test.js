@@ -293,6 +293,36 @@ test('si falla guardar la traza, la actividad se reintenta en el siguiente sync'
   assert.equal(repository.tracks.has('i1'), true);
 });
 
+test('reintenta una actividad fallida aunque quede fuera de la ventana', async () => {
+  const repository = createFakeRepository();
+  const base = createFilteringIntervals(ACTIVIDADES);
+  let fallar = true;
+  const intervals = {
+    ...base,
+    async getStreams(id) {
+      if (id === 'i1' && fallar) {
+        fallar = false;
+        throw new Error('fallo transitorio');
+      }
+      return base.getStreams(id);
+    },
+  };
+  const sync = buildSync(repository, intervals);
+
+  const primera = await sync.run({ desde: '2026-01-01', hasta: '2026-06-01' });
+  assert.equal(primera.nuevas, 1);
+  assert.equal(primera.hay_mas, true, 'queda una actividad pendiente');
+  assert.equal(repository.actividades.has('i1'), false);
+
+  // La segunda ventana ya no incluye i1 (1 de mayo), pero la cola de
+  // pendientes lo recupera igualmente.
+  const segunda = await sync.run({ desde: '2026-05-08', hasta: '2026-06-01' });
+  assert.equal(segunda.nuevas, 1);
+  assert.equal(segunda.hay_mas, false);
+  assert.equal(repository.actividades.has('i1'), true);
+  assert.equal(repository.tracks.has('i1'), true);
+});
+
 test('el backfill se detiene cuando ya no queda historial anterior', async () => {
   const repository = createFakeRepository();
   const intervals = createFilteringIntervals(ACTIVIDADES);
