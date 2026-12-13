@@ -1,37 +1,90 @@
-name: Bootstrap Garmin Session
+name: Garmin Daily Sync
 
 on:
+  schedule:
+    # Una vez al día a las 10:00 UTC
+    - cron: "0 10 * * *"
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
 
+# Nunca dos procesos usando la sesión Garmin a la vez
 concurrency:
   group: garmin-session
   cancel-in-progress: false
 
 jobs:
-  bootstrap:
+  sync:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Decode and write garmin tokens
-        env:
-          TOKENS: ${{ secrets.GARMIN_TOKENS_BASE64 }}
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
         run: |
-          if [ -z "$TOKENS" ]; then
-            echo "::error::Falta el secreto GARMIN_TOKENS_BASE64"
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Find newest Garmin session
+        id: last-run
+        uses: actions/github-script@v7
+        with:
+          result-encoding: string
+          script: |
+            const { data } = await github.rest.actions.listArtifactsForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              name: 'garmin-session',
+              per_page: 100
+            });
+            const newest = data.artifacts
+              .filter(a => !a.expired && a.workflow_run)
+              .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0];
+            if (!newest) {
+              console.log('No hay ninguna sesión guardada');
+              return '';
+            }
+            console.log(`Sesión más reciente: ejecución ${newest.workflow_run.id} (${newest.created_at})`);
+            return String(newest.workflow_run.id);
+
+      - name: Download Garmin session artifact
+        if: steps.last-run.outputs.result != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: garmin-session
+          path: session/garmin_session
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ steps.last-run.outputs.result }}
+
+      - name: Verify session token exists
+        id: verify
+        run: |
+          if [ ! -f session/garmin_session/garmin_tokens.json ]; then
+            echo "::error::No se encontró la sesión. Ejecuta Bootstrap Garmin Session."
             exit 1
           fi
-          mkdir -p session/garmin_session
-          printf '%s' "$TOKENS" | base64 -d > session/garmin_session/garmin_tokens.json
 
-      - name: Validate JSON
-        run: |
-          python3 -c "import json; json.load(open('session/garmin_session/garmin_tokens.json'))"
-          echo "JSON válido"
+      - name: Run Garmin sync
+        env:
+          GARMIN_EMAIL: ${{ secrets.GARMIN_EMAIL }}
+          GARMIN_PASSWORD: ${{ secrets.GARMIN_PASSWORD }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          USER_ID: ${{ secrets.USER_ID }}
+        run: python sync_garmin.py --days 7
 
       - name: Upload Garmin session artifact
+        # Se guarda aunque falle la sincronización
+        if: ${{ always() && steps.verify.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: garmin-session
