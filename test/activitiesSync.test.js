@@ -221,6 +221,38 @@ test('el segundo sync no vuelve a descargar lo ya guardado', async () => {
   assert.equal(repository.segmentos.length, 1, 'no se duplican segmentos');
 });
 
+test('una actividad de Strava sin trazas se guarda sin contar error', async () => {
+  const repository = createFakeRepository();
+  const strava = {
+    id: '20092493977',
+    start_date_local: '2026-05-02T08:00:00',
+    type: 'Ride',
+    moving_time: 1200,
+    distance: 9000,
+  };
+  const intervals = createFakeIntervals([ACTIVIDADES[0], strava]);
+  const getStreamsOriginal = intervals.getStreams;
+  intervals.getStreams = async (id) =>
+    id === strava.id ? null : getStreamsOriginal(id);
+  const sync = buildSync(repository, intervals);
+
+  const resultado = await sync.run({ desde: '2026-01-01', hasta: '2026-06-01' });
+
+  assert.equal(resultado.estado, 'listo');
+  assert.equal(resultado.errores, 0);
+  assert.equal(resultado.nuevas, 2);
+  assert.equal(resultado.hay_mas, false);
+  assert.equal(repository.actividades.has(strava.id), true, 'se guarda el resumen');
+  assert.equal(repository.tracks.has(strava.id), false, 'no se inventa una traza');
+
+  // En la siguiente ronda ya no se vuelve a pedir: consta como existente.
+  const llamadasAntes = intervals.llamadasStreams.length;
+  const segunda = await sync.run({ desde: '2026-01-01', hasta: '2026-06-01' });
+  assert.equal(segunda.nuevas, 0);
+  assert.equal(segunda.errores, 0);
+  assert.equal(intervals.llamadasStreams.length, llamadasAntes);
+});
+
 test('sin fecha, el sync empieza cerca de la última actividad guardada', async () => {
   const repository = createFakeRepository();
   const intervals = createFakeIntervals(ACTIVIDADES);

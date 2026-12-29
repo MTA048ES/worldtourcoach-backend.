@@ -58,6 +58,20 @@ test('getStreams usa la ruta singular de actividad', async () => {
   assert.match(urlPedida, /\/activity\/i999\/streams\.json$/);
 });
 
+test('getStreams devuelve null si Intervals no puede leer la traza (422 de Strava)', async () => {
+  const client = crearCliente(async () =>
+    respuesta(422, { status: 422, error: 'Cannot read Strava activities via the API' }),
+  );
+
+  assert.equal(await client.getStreams('20092493977'), null);
+});
+
+test('getStreams sigue fallando con otros errores HTTP', async () => {
+  const client = crearCliente(async () => respuesta(500, {}));
+
+  await assert.rejects(() => client.getStreams('i999'), /HTTP 500/);
+});
+
 test('getActivitySegments devuelve la lista de Intervals', async () => {
   let urlPedida = '';
   const client = crearCliente(async (url) => {
